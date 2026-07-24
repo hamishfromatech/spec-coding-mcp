@@ -243,6 +243,230 @@ class TestSpecStorage:
         assert feature["spec"]["title"] == "Test"
 
 
+class TestValidation:
+    """Tests for ID validation, enum validation, allowlists, and overwrite guards."""
+
+    def test_invalid_feature_id_rejected_on_create(self, storage):
+        """Path-traversal and unsafe IDs must be rejected."""
+        storage.init_structure()
+        for bad_id in ["../escape", "a/b", "a\\b", ".hidden", "", "has space", "a;b"]:
+            result = storage.create_feature(feature_id=bad_id, title="x", description="y")
+            assert result["success"] is False, f"expected rejection for {bad_id!r}"
+            assert "error" in result
+
+    def test_valid_feature_id_accepted(self, storage):
+        storage.init_structure()
+        result = storage.create_feature(feature_id="001-user-auth", title="x", description="y")
+        assert result["success"] is True
+
+    def test_delete_traversal_rejected(self, storage):
+        """delete_feature must not rmtree outside specs."""
+        storage.init_structure()
+        result = storage.delete_feature("../etc")
+        assert result["success"] is False
+        assert "error" in result
+
+    def test_delete_non_draft_rejected(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        storage.update_spec_status("001-test", "ready")
+        result = storage.delete_feature("001-test")
+        assert result["success"] is False
+        assert "draft" in result["error"]
+
+    def test_create_feature_duplicate_rejected(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        result = storage.create_feature("001-test", "Test2", "desc2")
+        assert result["success"] is False
+        assert "already exists" in result["error"]
+
+    def test_invalid_priority_rejected(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        result = storage.add_requirement(
+            feature_id="001-test", req_id="REQ-001", title="r",
+            description="d", priority="urgent"
+        )
+        assert result["success"] is False
+        assert "priority" in result["error"]
+
+    def test_invalid_category_rejected(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        result = storage.add_requirement(
+            feature_id="001-test", req_id="REQ-001", title="r",
+            description="d", category="perf"
+        )
+        assert result["success"] is False
+
+    def test_invalid_task_status_rejected(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        storage.create_tasks("001-test", [{"id": "TASK-001", "title": "t"}])
+        result = storage.update_task_status("001-test", "TASK-001", "finished")
+        assert result["success"] is False
+        assert "status" in result["error"]
+
+    def test_duplicate_requirement_rejected(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        storage.add_requirement("001-test", "REQ-001", "r", "d")
+        result = storage.add_requirement("001-test", "REQ-001", "r", "d")
+        assert result["success"] is False
+
+    def test_update_spec_allowlist(self, storage):
+        """update_spec must ignore id/created_at/status and allow allowed fields."""
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        ok = storage.update_spec("001-test", {
+            "title": "New Title",
+            "description": "New desc",
+            "tech_stack": ["Python"],
+            "constraints": ["fast"],
+            "id": "HACKED",
+            "created_at": "1970",
+            "status": "completed",
+        })
+        assert ok is True
+        feature = storage.get_feature("001-test")
+        spec = feature["spec"]
+        assert spec["title"] == "New Title"
+        assert spec["description"] == "New desc"
+        assert spec["tech_stack"] == ["Python"]
+        # protected fields untouched
+        assert spec["id"] == "001-test"
+        assert spec["status"] == "draft"  # NOT completed
+        assert spec["created_at"] != "1970"
+
+    def test_update_requirement(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        storage.add_requirement("001-test", "REQ-001", "Login", "d", priority="medium")
+        result = storage.update_requirement("001-test", "REQ-001", {"priority": "high", "title": "Sign in"})
+        assert result["success"] is True
+        feature = storage.get_feature("001-test")
+        req = feature["spec"]["requirements"][0]
+        assert req["priority"] == "high"
+        assert req["title"] == "Sign in"
+
+    def test_add_task(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        storage.create_tasks("001-test", [{"id": "TASK-001", "title": "first"}])
+        result = storage.add_task("001-test", title="extra", dependencies=["TASK-001"])
+        assert result["success"] is True
+        assert result["task"]["id"] == "TASK-002"
+        tasks = storage.get_tasks("001-test")
+        assert len(tasks["tasks"]) == 2
+        assert tasks["summary"]["total"] == 2
+
+    def test_create_tasks_overwrite_guard(self, storage):
+        """Re-creating tasks with progress must be refused without overwrite."""
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        storage.create_tasks("001-test", [{"id": "TASK-001", "title": "t"}])
+        storage.update_task_status("001-test", "TASK-001", "in_progress")
+        result = storage.create_tasks("001-test", [{"id": "TASK-001", "title": "t2"}])
+        assert result["success"] is False
+        assert "progress" in result["error"] or "overwrite" in result["error"]
+
+    def test_create_tasks_overwrite_preserves_progress(self, storage):
+        """With overwrite=True, matching task IDs keep their progress."""
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        storage.create_tasks("001-test", [
+            {"id": "TASK-001", "title": "t1"},
+            {"id": "TASK-002", "title": "t2"},
+        ])
+        storage.update_task_status("001-test", "TASK-001", "completed")
+        result = storage.create_tasks("001-test", [
+            {"id": "TASK-001", "title": "t1-redone"},
+            {"id": "TASK-003", "title": "t3"},
+        ], overwrite=True)
+        assert result["success"] is True
+        tasks = storage.get_tasks("001-test")
+        by_id = {t["id"]: t for t in tasks["tasks"]}
+        assert by_id["TASK-001"]["status"] == "completed"  # preserved
+        assert by_id["TASK-003"]["status"] == "pending"  # new
+        assert "TASK-002" not in by_id  # replaced
+
+    def test_import_overwrite_guard(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        exported = storage.export_feature("001-test")
+        result = storage.import_feature(exported, overwrite=False)
+        assert result["success"] is False
+        assert "overwrite" in result["error"]
+        result2 = storage.import_feature(exported, overwrite=True)
+        assert result2["success"] is True
+
+    def test_review_does_not_complete(self, storage):
+        """An approved review must set status to 'review', not 'completed'."""
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        storage.update_spec_status("001-test", "review")
+        result = storage.create_review("001-test", approved=True, feedback=["good"])
+        assert result["success"] is True
+        assert result["approved"] is True
+        feature = storage.get_feature("001-test")
+        assert feature["type"] == "active"  # still active, not archived
+        assert feature["spec"]["status"] == "review"  # NOT completed
+
+    def test_list_features_handles_missing_dirs(self, storage):
+        """list_features must not crash when specs/ doesn't exist yet."""
+        assert storage.list_features() == []
+
+    def test_list_features_orders_by_updated_at(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-old", "Old", "d")
+        # create second, then bump the first's updated_at so it becomes most recent
+        storage.create_feature("002-new", "New", "d")
+        # touch 001-old by adding a requirement (updates updated_at)
+        storage.add_requirement("001-old", "REQ-001", "r", "d")
+        features = storage.list_features()
+        assert features[0]["id"] == "001-old"
+        # updated_at present now
+        assert "updated_at" in features[0]
+
+    def test_get_current_feature(self, storage):
+        storage.init_structure()
+        storage.create_feature("001-a", "A", "d")
+        storage.create_feature("002-b", "B", "d")
+        storage.add_requirement("001-a", "REQ-001", "r", "d")  # bump 001-a
+        current = storage.get_current_feature()
+        assert current is not None
+        assert current["id"] == "001-a"
+
+    def test_get_feature_rejects_traversal(self, storage):
+        storage.init_structure()
+        assert storage.get_feature("../etc") is None
+
+    def test_atomic_write_does_not_corrupt(self, storage, temp_dir, monkeypatch):
+        """If a write fails mid-way, the existing file must be untouched."""
+        storage.init_structure()
+        storage.create_feature("001-test", "Test", "desc")
+        spec_file = storage.active_path / "001-test" / "spec.json"
+        original = spec_file.read_text()
+
+        # Force os.replace to fail and ensure original file is intact
+        import spec_coding.storage as st_mod
+        real_replace = st_mod.os.replace
+        call_count = {"n": 0}
+        def boom(*a, **k):
+            call_count["n"] += 1
+            raise OSError("simulated disk full")
+        monkeypatch.setattr(st_mod.os, "replace", boom)
+        result = storage.add_requirement("001-test", "REQ-001", "r", "d")
+        assert result["success"] is False
+        # original spec.json untouched
+        assert spec_file.read_text() == original
+        # no leftover .tmp files
+        leftover = list((storage.active_path / "001-test").glob(".*.tmp"))
+        assert leftover == []
+        assert call_count["n"] == 1
+
+
 class TestCompression:
     """Tests for TOON compression."""
 
@@ -288,6 +512,64 @@ class TestCompression:
         assert "name:" in result
         assert "Test" in result
         assert "count:" in result
+
+
+class TestServerLayer:
+    """Tests for the FastMCP tool wrappers (project targeting, format, validation)."""
+
+    def test_set_project_and_init(self, temp_dir):
+        import spec_coding.server as server
+        target = os.path.join(temp_dir, "myrepo", "specs")
+        out = server.spec_set_project(path=target, format="json")
+        data = json.loads(out)
+        assert data["success"] is True
+        assert data["specs_dir"] == os.path.abspath(target)
+        # subsequent calls operate on that dir
+        init = json.loads(server.spec_init(format="json"))
+        assert init["success"] is True
+        assert os.path.isdir(target)
+
+    def test_format_json_vs_toon(self, temp_dir):
+        import spec_coding.server as server
+        server.set_specs_dir(os.path.join(temp_dir, "specs"))
+        server.spec_init(format="json")
+        server.spec_create(feature_id="001-x", title="X", description="d", format="json")
+        as_json = server.spec_get(feature_id="001-x", format="json")
+        as_toon = server.spec_get(feature_id="001-x", format="toon")
+        # JSON output must parse; TOON output must differ and be smaller
+        parsed = json.loads(as_json)
+        assert parsed["success"] is True
+        assert len(as_toon) < len(as_json)
+
+    def test_set_status_rejects_completed(self, temp_dir):
+        import spec_coding.server as server
+        server.set_specs_dir(os.path.join(temp_dir, "specs"))
+        server.spec_init(format="json")
+        server.spec_create(feature_id="001-x", title="X", description="d", format="json")
+        out = json.loads(server.spec_set_status(feature_id="001-x", status="completed", format="json"))
+        assert out["success"] is False
+        assert "spec_complete" in out["error"]
+        # a valid status works
+        out2 = json.loads(server.spec_set_status(feature_id="001-x", status="in_progress", format="json"))
+        assert out2["success"] is True
+
+    def test_set_status_rejects_unknown(self, temp_dir):
+        import spec_coding.server as server
+        server.set_specs_dir(os.path.join(temp_dir, "specs"))
+        server.spec_init(format="json")
+        server.spec_create(feature_id="001-x", title="X", description="d", format="json")
+        out = json.loads(server.spec_set_status(feature_id="001-x", status="banana", format="json"))
+        assert out["success"] is False
+
+    def test_create_surfaces_storage_error(self, temp_dir):
+        """spec_create must report failure (not claim success) when the feature exists."""
+        import spec_coding.server as server
+        server.set_specs_dir(os.path.join(temp_dir, "specs"))
+        server.spec_init(format="json")
+        server.spec_create(feature_id="001-x", title="X", description="d", format="json")
+        out = json.loads(server.spec_create(feature_id="001-x", title="X2", description="d2", format="json"))
+        assert out["success"] is False
+        assert "already exists" in out["error"]
 
 
 if __name__ == "__main__":

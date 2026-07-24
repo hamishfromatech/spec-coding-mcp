@@ -1,0 +1,10 @@
+{
+  "name": "spec-coding",
+  "description": "Spec-driven coding workflow (Spec -> Plan -> Tasks -> Review -> Complete). Bundles an MCP server that persists structured feature specs, plans, and tasks in your project, plus skills that orchestrate the workflow.",
+  "version": "0.1.0",
+  "author": {
+    "name": "The A-Tech Corporation PTY LTD"
+  },
+  "homepage": "https://github.com/hamishfromatech/spec-coding-mcp",
+  "license": "MIT"
+}

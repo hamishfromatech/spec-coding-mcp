@@ -1,44 +1,63 @@
 """MCP Server for spec-driven coding - FastMCP implementation."""
 
 import json
-from typing import Optional, Annotated
+import os
+from pathlib import Path
+from typing import Annotated
 from fastmcp import FastMCP
 
-from .storage import SpecStorage
+from .storage import (
+    SpecStorage,
+    SETTABLE_FEATURE_STATUSES,
+    VALID_FEATURE_STATUSES,
+)
 from .compression import encode_compact, estimate_token_savings
 
 # Initialize FastMCP server
 mcp = FastMCP("spec-coding-mcp")
-storage: Optional[SpecStorage] = None
-compression_enabled: bool = True  # Default to compressed output for efficiency
+
+# --- Project targeting ----------------------------------------------------
+# The specs directory is resolved from (highest precedence first):
+#   1. a path set at runtime via spec_set_project / spec_init(path=...)
+#   2. the SPECS_DIR environment variable
+#   3. "specs" (relative to the server's working directory)
+_specs_dir: str = os.environ.get("SPECS_DIR", "specs")
+
+
+def get_specs_dir() -> str:
+    """Return the currently active specs directory."""
+    return _specs_dir
+
+
+def set_specs_dir(path: str) -> str:
+    """Set the specs directory for the rest of this session. Resolves to an
+    absolute path so subsequent calls don't depend on the server's CWD."""
+    global _specs_dir
+    _specs_dir = str(Path(path).expanduser().resolve())
+    return _specs_dir
 
 
 def get_storage() -> SpecStorage:
-    """Get or create the storage instance."""
-    global storage
-    if storage is None:
-        storage = SpecStorage()
-    return storage
+    """Return a storage instance bound to the current specs directory.
 
-
-def format_output(data: dict, use_compression: bool = None) -> str:
+    SpecStorage holds only paths (no cached state), so a fresh instance per call
+    is cheap and picks up any spec_set_project change immediately — avoiding the
+    stale-singleton problem where the first call locked the path forever.
     """
-    Format output data using TOON compression for efficient LLM context usage.
-    Reduces token count by 30-60% compared to JSON.
+    return SpecStorage(get_specs_dir())
 
-    Args:
-        data: Dictionary to output
-        use_compression: Override global compression setting
 
-    Returns:
-        Formatted string (TOON if compression enabled, JSON otherwise)
-    """
-    global compression_enabled
-    should_compress = use_compression if use_compression is not None else compression_enabled
+# Output-format helper. Tools pass the format string straight through; this is
+# the single place that decides TOON vs JSON, so behavior can't drift per-tool.
+Format = Annotated[str, "Output format: 'toon' (compressed, ~50% fewer tokens) or 'json' (standard JSON)"]
 
-    if should_compress:
-        return encode_compact(data)
-    return json.dumps(data, indent=2)
+
+def format_output(data: dict, fmt: str = "toon") -> str:
+    """Format tool output. 'json' returns indented JSON; anything else returns
+    compressed TOON. Keeping the switch in one place prevents per-tool drift."""
+    if fmt == "json":
+        return json.dumps(data, indent=2)
+    return encode_compact(data)
 
 
 # ============================================================================
@@ -46,37 +65,65 @@ def format_output(data: dict, use_compression: bool = None) -> str:
 # ============================================================================
 
 @mcp.tool
+def spec_set_project(
+    path: Annotated[str, "Path to the project's specs directory (will be created if missing)"],
+    format: Format = "toon"
+) -> str:
+    """Set the project directory this server operates on.
+
+    By default the server writes to ./specs (or $SPECS_DIR). Use this to point
+    it at a specific repo's specs directory from within a session. The path is
+    resolved to an absolute path and used for all subsequent calls.
+    """
+    resolved = set_specs_dir(path)
+    store = get_storage()
+    if not store.base_path.exists():
+        store.init_structure()
+    return format_output({
+        "success": True,
+        "specs_dir": resolved,
+        "message": f"Now operating on specs in {resolved}",
+    }, format)
+
+
+@mcp.tool
 def spec_init(
     project_name: Annotated[str, "Name of the project"] = "",
     description: Annotated[str, "Brief description of the project"] = "",
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    path: Annotated[str, "Optional path for the specs directory; switches the active project"] = "",
+    format: Format = "toon"
 ) -> str:
     """Initialize a new spec-driven coding project. Creates the specs directory structure with templates.
 
+    Pass `path` to target a specific project directory (created if missing);
+    otherwise initializes the current project's specs directory.
+
     Output uses TOON format by default for 30-60% token reduction.
     """
+    if path:
+        set_specs_dir(path)
     store = get_storage()
     result = store.init_structure()
 
     if project_name:
         project_file = store.base_path / "project.json"
         if project_file.exists():
-            data = json.loads(project_file.read_text())
+            data = json.loads(project_file.read_text(encoding="utf-8"))
             data["name"] = project_name
             data["description"] = description
             project_file.write_text(json.dumps(data, indent=2))
 
-    use_compression = format != "json"
     return format_output({
         "success": True,
         "message": "Spec-driven coding project initialized",
-        "structure": result
-    }, use_compression)
+        "specs_dir": str(store.base_path),
+        "structure": result,
+    }, format)
 
 
 @mcp.tool
 def spec_list(
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """List all features in the project, showing their status and progress.
 
@@ -84,17 +131,16 @@ def spec_list(
     """
     store = get_storage()
     features = store.list_features()
-    use_compression = format != "json"
     return format_output({
         "success": True,
         "count": len(features),
         "features": features
-    }, use_compression)
+    }, format)
 
 
 @mcp.tool
 def spec_current(
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Get the currently active feature (most recently updated).
 
@@ -103,17 +149,16 @@ def spec_current(
     store = get_storage()
     feature = store.get_current_feature()
 
-    use_compression = format != "json"
     if feature is None:
         return format_output({
             "success": False,
             "error": "No active features found"
-        }, use_compression)
+        }, format)
 
     return format_output({
         "success": True,
         "feature": feature
-    }, use_compression)
+    }, format)
 
 
 # ============================================================================
@@ -127,9 +172,12 @@ def spec_create(
     description: Annotated[str, "Detailed description of what the feature should accomplish"],
     tech_stack: Annotated[list[str], "Technologies to use for this feature"] = None,
     constraints: Annotated[list[str], "Technical or business constraints"] = None,
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Create a new feature specification. This is the starting point for spec-driven development.
+
+    Fails if a feature with this ID already exists (use spec_update to modify, or
+    spec_delete to remove a draft/planning feature first).
 
     Output uses TOON format by default for 30-60% token reduction.
     """
@@ -141,18 +189,15 @@ def spec_create(
         tech_stack=tech_stack or [],
         constraints=constraints or []
     )
-    use_compression = format != "json"
-    return format_output({
-        "success": True,
-        "message": f"Feature '{feature_id}' created",
-        "feature": result
-    }, use_compression)
+    if result.get("success"):
+        result["message"] = f"Feature '{feature_id}' created"
+    return format_output(result, format)
 
 
 @mcp.tool
 def spec_get(
     feature_id: Annotated[str, "ID of the feature to retrieve"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Get complete details of a feature including spec, plan, tasks, and review.
 
@@ -160,43 +205,45 @@ def spec_get(
     """
     store = get_storage()
     feature = store.get_feature(feature_id)
-    use_compression = format != "json"
 
     if feature is None:
         return format_output({
             "success": False,
             "error": f"Feature '{feature_id}' not found"
-        }, use_compression)
+        }, format)
 
     return format_output({
         "success": True,
         "feature": feature
-    }, use_compression)
+    }, format)
 
 
 @mcp.tool
 def spec_update(
     feature_id: Annotated[str, "ID of the feature to update"],
-    updates: Annotated[dict, "Fields to update (title, description, tech_stack, constraints)"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    updates: Annotated[dict, "Fields to update. Allowed: title, description, tech_stack, constraints (status is set via spec_set_status)"],
+    format: Format = "toon"
 ) -> str:
-    """Update fields in a feature specification.
+    """Update allowed fields in a feature specification.
+
+    Only title, description, tech_stack, and constraints may be changed here;
+    other keys are ignored to prevent corrupting id/created_at/status. Use
+    spec_set_status to change status.
 
     Output uses TOON format by default for 30-60% token reduction.
     """
     store = get_storage()
     success = store.update_spec(feature_id, updates)
-    use_compression = format != "json"
     return format_output({
         "success": success,
-        "message": f"Feature '{feature_id}' updated" if success else "Update failed"
-    }, use_compression)
+        "message": f"Feature '{feature_id}' updated" if success else "Update failed (feature not found)"
+    }, format)
 
 
 @mcp.tool
 def spec_delete(
     feature_id: Annotated[str, "ID of the feature to delete"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Delete a feature (only allowed for draft/planning status).
 
@@ -204,8 +251,7 @@ def spec_delete(
     """
     store = get_storage()
     result = store.delete_feature(feature_id)
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 # ============================================================================
@@ -221,7 +267,7 @@ def spec_add_requirement(
     priority: Annotated[str, "Priority level: 'low', 'medium', 'high', or 'critical'"] = "medium",
     category: Annotated[str, "Requirement category: 'functional' or 'non-functional'"] = "functional",
     acceptance_criteria: Annotated[list[str], "List of acceptance criteria"] = None,
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Add a requirement to a feature specification with acceptance criteria.
 
@@ -237,8 +283,7 @@ def spec_add_requirement(
         category=category,
         acceptance_criteria=acceptance_criteria or []
     )
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 @mcp.tool
@@ -246,7 +291,7 @@ def spec_update_requirement(
     feature_id: Annotated[str, "ID of the feature"],
     req_id: Annotated[str, "ID of the requirement to update"],
     updates: Annotated[dict, "Fields to update (title, description, priority, category)"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Update a specific requirement in a feature.
 
@@ -258,8 +303,7 @@ def spec_update_requirement(
         req_id=req_id,
         updates=updates
     )
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 # ============================================================================
@@ -275,7 +319,7 @@ def spec_plan(
     dependencies: Annotated[list[str], "External dependencies needed"] = None,
     risks: Annotated[list[dict], "Risks and mitigations"] = None,
     estimated_effort: Annotated[str, "Estimated effort (e.g., '2 days', '1 week')"] = "",
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Create an implementation plan for a feature with architecture and components.
 
@@ -291,14 +335,13 @@ def spec_plan(
         risks=risks or [],
         estimated_effort=estimated_effort
     )
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 @mcp.tool
 def spec_get_plan(
     feature_id: Annotated[str, "ID of the feature"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Get the implementation plan for a feature.
 
@@ -306,18 +349,17 @@ def spec_get_plan(
     """
     store = get_storage()
     plan = store.get_plan(feature_id)
-    use_compression = format != "json"
 
     if plan is None:
         return format_output({
             "success": False,
             "error": f"No plan found for feature '{feature_id}'"
-        }, use_compression)
+        }, format)
 
     return format_output({
         "success": True,
         "plan": plan
-    }, use_compression)
+    }, format)
 
 
 # ============================================================================
@@ -328,25 +370,30 @@ def spec_get_plan(
 def spec_tasks(
     feature_id: Annotated[str, "ID of the feature"],
     tasks: Annotated[list[dict], "List of tasks to create"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    overwrite: Annotated[bool, "If tasks already exist with progress, must be True to replace them (otherwise refused to prevent data loss)"] = False,
+    format: Format = "toon"
 ) -> str:
     """Create a task list for implementing a feature. Breaks down the plan into actionable tasks.
+
+    If tasks already exist and some are in_progress/completed/blocked, this is
+    refused unless overwrite=True (to avoid discarding progress). Existing task
+    progress for matching task IDs is preserved even when replacing.
 
     Output uses TOON format by default for 30-60% token reduction.
     """
     store = get_storage()
     result = store.create_tasks(
         feature_id=feature_id,
-        tasks=tasks
+        tasks=tasks,
+        overwrite=overwrite,
     )
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 @mcp.tool
 def spec_get_tasks(
     feature_id: Annotated[str, "ID of the feature"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Get all tasks for a feature with their current status.
 
@@ -354,18 +401,17 @@ def spec_get_tasks(
     """
     store = get_storage()
     tasks = store.get_tasks(feature_id)
-    use_compression = format != "json"
 
     if tasks is None:
         return format_output({
             "success": False,
             "error": f"No tasks found for feature '{feature_id}'"
-        }, use_compression)
+        }, format)
 
     return format_output({
         "success": True,
         "tasks": tasks
-    }, use_compression)
+    }, format)
 
 
 @mcp.tool
@@ -374,7 +420,7 @@ def spec_update_task(
     task_id: Annotated[str, "ID of the task to update"],
     status: Annotated[str, "New status: 'pending', 'in_progress', 'completed', or 'blocked'"],
     notes: Annotated[str, "Optional notes to add"] = None,
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Update a task's status (pending, in_progress, completed, blocked).
 
@@ -387,8 +433,7 @@ def spec_update_task(
         status=status,
         notes=notes
     )
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 @mcp.tool
@@ -398,7 +443,7 @@ def spec_add_task(
     description: Annotated[str, "What needs to be done"] = "",
     dependencies: Annotated[list[str], "IDs of prerequisite tasks"] = None,
     notes: Annotated[str, "Additional notes"] = "",
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Add a new task to a feature.
 
@@ -412,8 +457,7 @@ def spec_add_task(
         dependencies=dependencies or [],
         notes=notes
     )
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 # ============================================================================
@@ -427,9 +471,12 @@ def spec_review(
     feedback: Annotated[list[str], "General feedback"] = None,
     issues: Annotated[list[str], "Issues found during review"] = None,
     recommendations: Annotated[list[str], "Recommendations for improvement"] = None,
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Create a review for a completed feature with approval status.
+
+    Recording an approved review sets the feature status to 'review' but does
+    NOT archive it; call spec_complete to move it to completed.
 
     Output uses TOON format by default for 30-60% token reduction.
     """
@@ -441,14 +488,13 @@ def spec_review(
         issues=issues or [],
         recommendations=recommendations or []
     )
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 @mcp.tool
 def spec_get_review(
     feature_id: Annotated[str, "ID of the feature"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Get the review for a feature.
 
@@ -456,18 +502,17 @@ def spec_get_review(
     """
     store = get_storage()
     review = store.get_review(feature_id)
-    use_compression = format != "json"
 
     if review is None:
         return format_output({
             "success": False,
             "error": f"No review found for feature '{feature_id}'"
-        }, use_compression)
+        }, format)
 
     return format_output({
         "success": True,
         "review": review
-    }, use_compression)
+    }, format)
 
 
 # ============================================================================
@@ -477,26 +522,34 @@ def spec_get_review(
 @mcp.tool
 def spec_set_status(
     feature_id: Annotated[str, "ID of the feature"],
-    status: Annotated[str, "New status: 'draft', 'planning', 'ready', 'in_progress', 'review', or 'completed'"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    status: Annotated[str, "New status: 'draft', 'planning', 'ready', 'in_progress', or 'review' (use spec_complete for 'completed')"],
+    format: Format = "toon"
 ) -> str:
-    """Set the status of a feature (draft, planning, ready, in_progress, review, completed).
+    """Set the status of a feature (draft, planning, ready, in_progress, review).
+
+    'completed' is not allowed here — use spec_complete to archive a feature.
 
     Output uses TOON format by default for 30-60% token reduction.
     """
+    if status not in SETTABLE_FEATURE_STATUSES:
+        return format_output({
+            "success": False,
+            "error": f"Invalid status {status!r}; valid: {sorted(SETTABLE_FEATURE_STATUSES)} "
+                     f"(use spec_complete to complete a feature)"
+        }, format)
+
     store = get_storage()
     success = store.update_spec_status(feature_id, status)
-    use_compression = format != "json"
     return format_output({
         "success": success,
-        "message": f"Feature status set to '{status}'" if success else "Status update failed"
-    }, use_compression)
+        "message": f"Feature status set to '{status}'" if success else "Status update failed (feature not found)"
+    }, format)
 
 
 @mcp.tool
 def spec_complete(
     feature_id: Annotated[str, "ID of the feature"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    format: Format = "toon"
 ) -> str:
     """Mark a feature as complete and move it to completed.
 
@@ -504,8 +557,7 @@ def spec_complete(
     """
     store = get_storage()
     result = store.complete_feature(feature_id)
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    return format_output(result, format)
 
 
 # ============================================================================
@@ -532,16 +584,18 @@ def spec_export(
 @mcp.tool
 def spec_import(
     feature_data: Annotated[str, "JSON string of the feature data to import"],
-    format: Annotated[str, "Output format: 'toon' for compressed, 'json' for standard JSON"] = "toon"
+    overwrite: Annotated[bool, "If a feature with this ID already exists, must be True to replace it"] = False,
+    format: Format = "toon"
 ) -> str:
     """Import a feature from JSON.
+
+    Fails if a feature with the same ID already exists unless overwrite=True.
 
     Output uses TOON format by default for 30-60% token reduction.
     """
     store = get_storage()
-    result = store.import_feature(feature_data)
-    use_compression = format != "json"
-    return format_output(result, use_compression)
+    result = store.import_feature(feature_data, overwrite=overwrite)
+    return format_output(result, format)
 
 
 # ============================================================================
@@ -552,7 +606,11 @@ def spec_import(
 def spec_analyze(
     feature_id: Annotated[str, "ID of the feature to analyze"]
 ) -> str:
-    """Analyze token savings between TOON and JSON formats for a feature. Shows compression statistics."""
+    """Analyze token savings between TOON and JSON formats for a feature.
+
+    Note: token counts are estimated using a ~4 chars/token heuristic, not a real
+    tokenizer; treat them as indicative, not exact.
+    """
     store = get_storage()
     feature = store.get_feature(feature_id)
 
@@ -562,7 +620,6 @@ def spec_analyze(
             "error": f"Feature '{feature_id}' not found"
         }, indent=2)
 
-    # Compare JSON vs TOON sizes
     json_str = json.dumps(feature, indent=2)
     toon_str = encode_compact(feature)
     savings = estimate_token_savings(json_str, toon_str)
@@ -577,17 +634,20 @@ def spec_analyze(
         "estimated_toon_tokens": savings["estimated_toon_tokens"],
         "token_savings": savings["token_savings"],
         "percent_reduction": savings["percent_reduction"],
-        "note": "TOON format reduces token usage by ~50%, improving LLM context efficiency"
+        "note": "Token counts estimated via ~4 chars/token heuristic (not a real tokenizer). "
+                "TOON reduces character count substantially; real tokenizer savings vary."
     }, indent=2)
 
 
 # ============================================================================
 # RESOURCES
+# Resources return standard JSON (they are structured data, not chat output),
+# so they intentionally do not use the TOON compression used by tools.
 # ============================================================================
 
 @mcp.resource("spec://features/{feature_id}/spec")
 def get_feature_spec(feature_id: str) -> str:
-    """Get the specification for a feature."""
+    """Get the specification for a feature (JSON)."""
     store = get_storage()
     feature = store.get_feature(feature_id)
 
@@ -599,7 +659,7 @@ def get_feature_spec(feature_id: str) -> str:
 
 @mcp.resource("spec://features/{feature_id}/plan")
 def get_feature_plan(feature_id: str) -> str:
-    """Get the implementation plan for a feature."""
+    """Get the implementation plan for a feature (JSON)."""
     store = get_storage()
     feature = store.get_feature(feature_id)
 
@@ -611,7 +671,7 @@ def get_feature_plan(feature_id: str) -> str:
 
 @mcp.resource("spec://features/{feature_id}/tasks")
 def get_feature_tasks(feature_id: str) -> str:
-    """Get the task list for a feature."""
+    """Get the task list for a feature (JSON)."""
     store = get_storage()
     feature = store.get_feature(feature_id)
 
@@ -637,63 +697,34 @@ This MCP server provides tools for structured, specification-driven development.
 
 ## Getting Started
 
-1. **Initialize the project**:
-   ```
-   Use spec_init to create the specs directory structure
-   ```
-
-2. **Create a feature specification**:
-   ```
-   Use spec_create with:
-   - feature_id: Unique identifier (e.g., "001-user-auth")
-   - title: Clear, concise feature title
-   - description: What the feature should accomplish
-   ```
-
-3. **Add requirements**:
-   ```
-   Use spec_add_requirement for each requirement with acceptance criteria
-   ```
-
-4. **Create implementation plan**:
-   ```
-   Use spec_plan to define architecture, components, and risks
-   ```
-
-5. **Break into tasks**:
-   ```
-   Use spec_tasks to create actionable implementation tasks
-   ```
-
-6. **Track progress**:
-   ```
-   Use spec_update_task to mark tasks as in_progress, completed, or blocked
-   ```
-
-7. **Review and complete**:
-   ```
-   Use spec_review to evaluate implementation
-   Use spec_complete to archive completed features
-   ```
+1. **Target the right project** (optional): `spec_set_project(path)` to point at your repo's specs directory, or set the `SPECS_DIR` env var.
+2. **Initialize the project**: `spec_init`
+3. **Create a feature specification**: `spec_create` (feature_id, title, description)
+4. **Add requirements**: `spec_add_requirement` for each requirement with acceptance criteria
+5. **Create implementation plan**: `spec_plan` (architecture, components, risks)
+6. **Break into tasks**: `spec_tasks` (refused if it would discard progress; pass overwrite=True to replace)
+7. **Track progress**: `spec_update_task` (pending → in_progress → completed/blocked)
+8. **Review and complete**: `spec_review` then `spec_complete` to archive
 
 ## Available Tools
 
 | Tool | Purpose |
 |------|---------|
+| spec_set_project | Point the server at a project's specs directory |
 | spec_init | Initialize project structure |
 | spec_list | List all features |
 | spec_current | Get most recently updated feature |
-| spec_create | Create new feature spec |
+| spec_create | Create new feature spec (fails if ID exists) |
 | spec_get | Get feature details |
-| spec_update | Update feature fields |
+| spec_update | Update feature fields (title/description/tech_stack/constraints) |
 | spec_add_requirement | Add requirement with criteria |
 | spec_plan | Create implementation plan |
-| spec_tasks | Create task list |
+| spec_tasks | Create task list (guards against wiping progress) |
 | spec_update_task | Update task status |
-| spec_review | Create review |
-| spec_complete | Complete and archive |
+| spec_review | Create review (status → review) |
+| spec_complete | Archive completed feature |
 
-Start by initializing the project and creating your first feature specification.
+Start by targeting a project and creating your first feature specification.
 """
 
     return """# Spec-Driven Development Workflow
@@ -862,6 +893,9 @@ Break down the implementation into actionable tasks using `spec_tasks`:
    }}
    ```
 
+Note: if tasks already exist with progress, `spec_tasks` will refuse unless you
+pass `overwrite=True`. Existing progress for matching task IDs is preserved.
+
 Create tasks now using `spec_tasks`, then use `spec_update_task` to track progress.
 """
 
@@ -917,7 +951,8 @@ Perform a thorough review before completing the feature:
    - No obvious bottlenecks?
    - Resources used efficiently?
 
-Use `spec_review` to record the review outcome:
+Use `spec_review` to record the review outcome (this sets status to 'review' but
+does NOT archive), then `spec_complete` to archive the feature if approved:
 ```
 spec_review(
   feature_id="{feature_id}",
@@ -927,8 +962,6 @@ spec_review(
   recommendations=["..."]
 )
 ```
-
-If approved, use `spec_complete` to archive the feature.
 """
 
 

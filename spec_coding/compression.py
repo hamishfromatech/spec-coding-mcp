@@ -202,13 +202,18 @@ def encode_compact(value: Any) -> str:
 
 def estimate_token_savings(json_str: str, toon_str: str) -> dict:
     """
-    Estimate the token savings when using TOON vs JSON.
-    Returns stats about character and estimated token reduction.
+    Estimate the savings when using TOON vs JSON.
+
+    Character counts are exact. Token counts are a *rough heuristic* (~4 chars
+    per token), not a real tokenizer count — real BPE tokenizers (e.g. tiktoken)
+    tokenize JSON's structural punctuation efficiently, so actual token savings
+    are typically smaller than this char-based estimate. Treat the token fields
+    as indicative, the char fields as accurate.
     """
     json_len = len(json_str)
     toon_len = len(toon_str)
 
-    # Rough estimate: ~4 chars per token on average
+    # Rough heuristic: ~4 chars per token on average (NOT a real tokenizer)
     json_tokens = json_len // 4
     toon_tokens = toon_len // 4
 

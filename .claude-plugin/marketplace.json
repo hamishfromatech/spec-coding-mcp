@@ -1,0 +1,18 @@
+{
+  "name": "spec-coding-marketplace",
+  "owner": {
+    "name": "The A-Tech Corporation PTY LTD",
+    "email": "hamish@atech.industries"
+  },
+  "plugins": [
+    {
+      "name": "spec-coding",
+      "source": ".",
+      "description": "Spec-driven coding workflow (Spec -> Plan -> Tasks -> Review -> Complete) with a bundled MCP server and orchestrating skills.",
+      "version": "0.1.0",
+      "author": {
+        "name": "The A-Tech Corporation PTY LTD"
+      }
+    }
+  ]
+}

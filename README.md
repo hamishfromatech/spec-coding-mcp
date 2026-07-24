@@ -77,13 +77,55 @@ Or with Python directly:
 }
 ```
 
+## Installation as a Claude Code plugin
+
+This repo is also a Claude Code plugin + marketplace. Install it in one step:
+
+```
+/plugin marketplace add hamishfromatech/spec-coding-mcp
+/plugin install spec-coding@spec-coding-marketplace
+```
+
+Or add the local checkout directly:
+
+```
+/plugin marketplace add /path/to/spec-coding-mcp
+/plugin install spec-coding@spec-coding-marketplace
+```
+
+Installing the plugin bundles the MCP server (via `.mcp.json`, launched with
+`uv run --project ${CLAUDE_PLUGIN_ROOT} spec-coding-mcp`) **and** a set of skills
+that orchestrate the workflow:
+
+| Skill | When it loads |
+|-------|---------------|
+| `spec-workflow` | The full Spec → Plan → Tasks → Review → Complete flow |
+| `spec-create`   | Defining a feature spec and its requirements |
+| `spec-plan`     | Planning implementation, architecture, and risks |
+| `spec-tasks`    | Breaking a plan into tasks and tracking progress |
+| `spec-review`   | Reviewing completed work and archiving a feature |
+
+When installed as a plugin, `SPECS_DIR` is unset by default, so specs are read
+and written under `./specs` relative to your project's working directory. Point
+the server elsewhere with `spec_set_project(path)` or the `SPECS_DIR` env var.
+
+### Targeting a project
+
+By default the server reads/writes specs under `./specs` relative to its working
+directory. You can override this in three ways (highest precedence first):
+
+1. `spec_set_project(path)` — point the server at a project's specs directory from within a session (created if missing).
+2. The `SPECS_DIR` environment variable.
+3. `./specs` (the default), or pass `path` to `spec_init`.
+
 ## Available Tools
 
 ### Project Management
 
 | Tool | Description |
 |------|-------------|
-| `spec_init` | Initialize a new spec-driven project |
+| `spec_init` | Initialize a new spec-driven project (optional `path` to target a directory) |
+| `spec_set_project` | Point the server at a project's specs directory |
 | `spec_list` | List all features in the project |
 | `spec_current` | Get the currently active feature |
 
@@ -114,7 +156,7 @@ Or with Python directly:
 
 | Tool | Description |
 |------|-------------|
-| `spec_tasks` | Create a task list from a plan |
+| `spec_tasks` | Create a task list from a plan (refused if it would discard progress; pass `overwrite=True` to replace) |
 | `spec_get_tasks` | Get all tasks for a feature |
 | `spec_update_task` | Update a task's status |
 | `spec_add_task` | Add a new task |
@@ -123,9 +165,9 @@ Or with Python directly:
 
 | Tool | Description |
 |------|-------------|
-| `spec_review` | Create a review with approval status |
+| `spec_review` | Create a review with approval status (sets status to `review`; does not archive) |
 | `spec_get_review` | Get the review for a feature |
-| `spec_set_status` | Set feature status manually |
+| `spec_set_status` | Set feature status manually (not `completed` — use `spec_complete`) |
 | `spec_complete` | Mark feature as complete and archive |
 
 ### Import/Export
@@ -133,7 +175,7 @@ Or with Python directly:
 | Tool | Description |
 |------|-------------|
 | `spec_export` | Export a feature as JSON |
-| `spec_import` | Import a feature from JSON |
+| `spec_import` | Import a feature from JSON (refused if ID exists; pass `overwrite=True` to replace) |
 | `spec_analyze` | Analyze token savings between TOON and JSON formats |
 
 ## Output Format
